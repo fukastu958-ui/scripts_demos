@@ -34,6 +34,7 @@ if _TEST_DIR not in sys.path:
     sys.path.insert(0, _TEST_DIR)
 
 from internvl.model.internvl_chat import InternVLChatConfig, InternVLChatModel
+from internvl.model.internvl_chat.modeling_internvl_chat import pack_pathway_output
 from internvl.train.constants import (BOX_END_TOKEN, BOX_START_TOKEN,
                                       IMG_CONTEXT_TOKEN, IMG_END_TOKEN,
                                       IMG_START_TOKEN, QUAD_END_TOKEN,
@@ -49,41 +50,65 @@ IMAGE_SIZE = 448
 MAX_DYNAMIC_PATCH = 12
 DOWN_SAMPLE_RATIO = 0.5
 TEMPLATE = 'internvl2_5'
+# Cap on total frames fed to SlowFast / ViT. Long videos are uniformly
+# subsampled down to this many frames before any processing. Must be a
+# multiple of 4 (SlowFast slow-pathway needs T // 4 >= 1).
+MAX_TOTAL_FRAMES = 64
+# Per-chunk batch size when running the ViT over sampled frames — controls
+# the peak activation memory of `extract_feature`.
+VIT_CHUNK = 4
 DEFAULT_QUESTION = (
     'Please analyze these video frames and rate the overall quality of the '
     'video. Describe the main quality issues you observe.'
 )
 
 
-def load_video(video_path, input_size=IMAGE_SIZE):
+def load_video(video_path, input_size=IMAGE_SIZE,
+               max_total_frames=MAX_TOTAL_FRAMES):
     """Returns (pil_per_frame_list, sampled_frame_indices).
 
-    `pil_per_frame_list` covers EVERY decoded frame (consumed by the SlowFast
-    motion branch); only `sampled_frame_indices` will be exposed to the ViT
-    via image_flags.
+    `pil_per_frame_list` is uniformly subsampled to at most
+    `max_total_frames` PIL frames (multiple of 4). Those frames feed both
+    SlowFast and ViT. `sampled_frame_indices` indexes into that subsampled
+    list and marks the positions exposed to the ViT (~1 fps over the
+    subsampled timeline).
     """
+    cap = (max_total_frames // 4) * 4
+    assert cap >= 4, 'max_total_frames must be >= 4'
+
     if video_path.lower().endswith('.gif'):
         with Image.open(video_path) as img:
-            frames = []
+            raw_frames = []
             for f in range(img.n_frames):
                 img.seek(f)
-                frames.append(img.copy().convert('RGB'))
-        fps = 10.0
-        num_segments = max(int(len(frames) // fps), 1)
-        max_frame = len(frames) - 1
+                raw_frames.append(img.copy().convert('RGB'))
+        src_fps = 10.0
     else:
         vr = VideoReader(video_path, ctx=cpu(0), num_threads=1)
-        total = len(vr) // 4 * 4   # SlowFast wants T divisible by 4
-        fps = float(vr.get_avg_fps())
-        num_segments = max(int(total // fps), 1)
-        max_frame = total - 1
-        frames = [Image.fromarray(vr[i].asnumpy()).convert('RGB')
-                  for i in range(total)]
+        src_fps = float(vr.get_avg_fps())
+        src_len = len(vr)
+        raw_frames = None  # decoded lazily below to skip frames we don't need
 
-    frame_indices = np.array(
-        [int(round(fps * i)) for i in range(num_segments)]
+    src_total = len(raw_frames) if raw_frames is not None else src_len
+    src_total_aligned = (src_total // 4) * 4
+    take = min(src_total_aligned, cap)
+
+    # Uniformly sample `take` indices over the original video timeline.
+    pick = np.linspace(0, src_total_aligned - 1, num=take).astype(int)
+
+    if raw_frames is not None:
+        frames = [raw_frames[i] for i in pick]
+    else:
+        batch = vr.get_batch(pick.tolist()).asnumpy()
+        frames = [Image.fromarray(batch[i]).convert('RGB') for i in range(take)]
+
+    # Effective fps of the (sub)sampled list, used to pick ~1 fps for ViT.
+    eff_fps = src_fps * take / max(src_total_aligned, 1)
+    num_segments = max(int(take // max(eff_fps, 1.0)), 1)
+    frame_indices = np.clip(
+        np.array([int(round(eff_fps * i)) for i in range(num_segments)]),
+        0, take - 1,
     )
-    frame_indices = np.clip(frame_indices, 0, max_frame)
 
     pil_list = [dynamic_preprocess(im, image_size=input_size,
                                    use_thumbnail=True, max_num=1)[0]
@@ -181,21 +206,64 @@ def load_model(model_path):
     return model, tokenizer
 
 
+def _extract_vit_chunked(model, pixel_values, chunk=VIT_CHUNK):
+    """Run `model.extract_feature` over `pixel_values` in small batches to
+    cap peak activation memory. Returns a [T, num_image_token, C] tensor.
+    """
+    out = []
+    for i in range(0, pixel_values.shape[0], chunk):
+        out.append(model.extract_feature(pixel_values[i:i + chunk]))
+    return torch.cat(out, dim=0)
+
+
 @torch.inference_mode()
 def infer(model, tokenizer, video_path, question, max_new_tokens=1024):
     inputs = build_inputs(video_path, question, tokenizer,
                           num_image_token=model.num_image_token)
     device = next(model.parameters()).device
-    output = model.chat2(
-        tokenizer=tokenizer,
-        pixel_values=inputs['pixel_values'].to(device, dtype=torch.bfloat16),
-        input_ids=inputs['input_ids'].to(device),
-        attention_mask=inputs['attention_mask'].to(device),
-        image_flags=inputs['image_flags'].to(device),
-        generation_config=dict(max_new_tokens=max_new_tokens,
-                               do_sample=False, temperature=1.0),
+
+    pixel_values = inputs['pixel_values'].to(device, dtype=torch.bfloat16)
+    input_ids = inputs['input_ids'].to(device)
+    attention_mask = inputs['attention_mask'].to(device)
+    image_flags = inputs['image_flags'].to(device).squeeze(-1)
+
+    # ---- ViT branch: only run on sampled frames (image_flags == 1) -------
+    sampled_pixels = pixel_values[image_flags == 1]
+    vit_embeds = _extract_vit_chunked(model, sampled_pixels)  # [N, K, C]
+
+    # ---- SlowFast motion branch: needs ALL (subsampled) frames -----------
+    frames = pixel_values.view(1, -1, 3, IMAGE_SIZE, IMAGE_SIZE)
+    frames = frames.permute(0, 2, 1, 3, 4)             # [1, 3, T, H, W]
+    slowfast_in = pack_pathway_output(frames, device)
+    motion_feature = model.slowfast_model(slowfast_in)
+    motion_feature = motion_feature.view(frames.shape[2], -1)  # [T, 256]
+    motion_embeds = model.motion_mlp(motion_feature)            # [T, C]
+
+    # ---- Stitch ViT + motion into the IMG_CONTEXT slots ------------------
+    input_embeds = model.language_model.get_input_embeddings()(input_ids).clone()
+    B, N, C = input_embeds.shape
+    input_embeds = input_embeds.reshape(B * N, C)
+    selected = (input_ids.reshape(B * N) == model.img_context_token_id)
+    all_embeds = torch.cat((vit_embeds.reshape(-1, C), motion_embeds), dim=0)
+    assert selected.sum().item() == all_embeds.shape[0], (
+        f'IMG_CONTEXT count {selected.sum().item()} != '
+        f'vit+motion embeds {all_embeds.shape[0]}'
     )
-    return output
+    input_embeds[selected] = input_embeds[selected] * 0.0 + all_embeds
+    input_embeds = input_embeds.reshape(B, N, C)
+
+    # ---- Generate --------------------------------------------------------
+    eos_token_id = tokenizer.convert_tokens_to_ids('<|im_end|>')
+    gen = model.language_model.generate(
+        inputs_embeds=input_embeds,
+        attention_mask=attention_mask,
+        max_new_tokens=max_new_tokens,
+        do_sample=False,
+        temperature=1.0,
+        eos_token_id=eos_token_id,
+        pad_token_id=tokenizer.pad_token_id,
+    )
+    return tokenizer.batch_decode(gen, skip_special_tokens=True)[0]
 
 
 def main():
@@ -204,7 +272,15 @@ def main():
     ap.add_argument('--video', required=True)
     ap.add_argument('--question', default=DEFAULT_QUESTION)
     ap.add_argument('--max_new_tokens', type=int, default=1024)
+    ap.add_argument('--max_total_frames', type=int, default=MAX_TOTAL_FRAMES,
+                    help='Cap on frames after uniform subsampling (multiple of 4).')
+    ap.add_argument('--vit_chunk', type=int, default=VIT_CHUNK,
+                    help='Per-chunk batch size for the ViT pass.')
     args = ap.parse_args()
+
+    global MAX_TOTAL_FRAMES, VIT_CHUNK
+    MAX_TOTAL_FRAMES = args.max_total_frames
+    VIT_CHUNK = args.vit_chunk
 
     model, tokenizer = load_model(args.model_path)
     out = infer(model, tokenizer, args.video, args.question,
